@@ -6,6 +6,8 @@ from sqlalchemy.orm import selectinload
 from app.core.database import get_db
 from app.models.booking import Booking
 from app.models.customer import Customer
+from app.models.flight_seat import FlightSeat
+from app.models.ticket import Ticket
 from app.schemas.booking import (
     BookingConfirmRequest,
     BookingCreate,
@@ -68,15 +70,17 @@ async def create_booking(
     When async_ingest=False (default), synchronously waits for DB commit and returns 201 Created.
     """
     if payload.hold_token:
-        hold_details = await seat_inventory.get_hold_details(payload.hold_token)
-        if not hold_details:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail={
-                    "error": "Seat Conflict",
-                    "message": f"Hold token '{payload.hold_token}' is invalid or has expired",
-                },
-            )
+        tokens = [t.strip() for t in payload.hold_token.split(",") if t.strip()]
+        for tok in tokens:
+            hold_details = await seat_inventory.get_hold_details(tok)
+            if not hold_details:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "error": "Seat Conflict",
+                        "message": f"Hold token '{tok}' is invalid or has expired",
+                    },
+                )
 
     if async_ingest:
         event_id = await write_stream_service.dispatch_async(
@@ -132,7 +136,11 @@ async def lookup_booking(
             stmt = (
                 select(Booking)
                 .where(Booking.booking_code == norm_code)
-                .options(selectinload(Booking.tickets))
+                .options(
+                    selectinload(Booking.tickets)
+                    .selectinload(Ticket.flight_seat)
+                    .selectinload(FlightSeat.seat)
+                )
             )
             if norm_last_name:
                 stmt = stmt.join(Customer, Booking.customer_id == Customer.customer_id).where(
@@ -189,7 +197,11 @@ async def get_booking(
             stmt = (
                 select(Booking)
                 .where(Booking.booking_id == booking_id)
-                .options(selectinload(Booking.tickets))
+                .options(
+                    selectinload(Booking.tickets)
+                    .selectinload(Ticket.flight_seat)
+                    .selectinload(FlightSeat.seat)
+                )
             )
             res = await session.execute(stmt)
             booking = res.scalar_one_or_none()

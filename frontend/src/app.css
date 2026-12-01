@@ -1,0 +1,38 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  }
+
+  .font-mono {
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* ANTI-AI DESIGN SYSTEM RULES: SOLID, BLOCKY, PHYSICAL HUMAN DESIGN          */
+/* -------------------------------------------------------------------------- */
+
+/* Strict ban on glassmorphic translucency */
+.glass, .backdrop-blur, [class*="backdrop-blur"] {
+  backdrop-filter: none !important;
+}
+
+/* Custom scrollbars with crisp solid boundaries */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: #0f172a;
+}
+::-webkit-scrollbar-thumb {
+  background: #334155;
+  border-radius: 2px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #475569;
+}

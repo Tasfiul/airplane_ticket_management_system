@@ -28,6 +28,7 @@ class CustomerResponse(BaseModel):
     first_name: str
     last_name: str
     email: str
+    role: str = "USER"
     city: str | None
     postal_code: str | None
     division: str | None

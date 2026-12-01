@@ -37,6 +37,7 @@ Database_handling.md
 api_endpoints_specification.md
 locust_reports
 frontendplan.md
+docs
 # Linters & Type Checking
 .mypy_cache/
 .ruff_cache/
@@ -51,6 +52,10 @@ frontendplan.md
 # Operating System files
 .DS_Store
 Thumbs.db
+
+# Frontend Dependencies
+node_modules/
+.svelte-kit/
 
 # Logs & temporary run files
 *.log

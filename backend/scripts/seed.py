@@ -18,6 +18,7 @@ import asyncio
 import time
 import asyncpg
 from app.core.config import settings
+from app.services.admin_seed import ensure_admin_user_asyncpg
 
 BCRYPT_PASSWORD_HASH = "$2b$10$CRCpLuwFqEw/ZMqxpSzpEuM5euYTrdJFWDJkEO41v/K/lkzD7DZ6C"  # "password123"
 
@@ -38,7 +39,8 @@ async def seed():
             "SELECT EXISTS (SELECT 1 FROM flight_seat LIMIT 1);"
         )
         if already_seeded:
-            print("Database is already seeded with flight_seat inventory. Skipping seed.")
+            admin_id = await ensure_admin_user_asyncpg(conn)
+            print(f"Database is already seeded with flight_seat inventory. Ensured admin user '{settings.ADMIN_EMAIL}' (id={admin_id}). Skipping bulk seed.")
             return
 
         print("Starting high-scale database seeding...")
@@ -64,7 +66,7 @@ async def seed():
         t0 = time.perf_counter()
         await conn.execute(f"""
             INSERT INTO customer (
-                customer_id, first_name, last_name, email, password_hash,
+                customer_id, first_name, last_name, email, password_hash, role,
                 city, postal_code, division, country, date_of_birth, created_at
             )
             SELECT 
@@ -73,6 +75,7 @@ async def seed():
                 'User' || i,
                 'user_' || i || '@example.com',
                 '{BCRYPT_PASSWORD_HASH}',
+                'USER',
                 (ARRAY['New York', 'Los Angeles', 'Chicago', 'Houston', 'Phoenix', 'Philadelphia', 'San Antonio', 'San Diego', 'Dallas', 'San Jose'])[(i % 10) + 1],
                 LPAD(((i % 90000) + 10000)::text, 5, '0'),
                 (ARRAY['NY', 'CA', 'IL', 'TX', 'AZ', 'PA', 'TX', 'CA', 'TX', 'CA'])[(i % 10) + 1],
@@ -82,6 +85,10 @@ async def seed():
             FROM generate_series(1, 50000) AS i;
         """)
         print(f" -> 50,000 customers seeded in {time.perf_counter() - t0:.2f}s")
+
+        # 3b. Seed .env Admin User
+        admin_id = await ensure_admin_user_asyncpg(conn)
+        print(f" -> Seeded admin user '{settings.ADMIN_EMAIL}' (id={admin_id})")
 
         # 4. Seed 100 Planes
         print("Seeding 100 physical planes...")

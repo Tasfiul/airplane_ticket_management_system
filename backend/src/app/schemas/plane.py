@@ -31,3 +31,14 @@ class AdminMetricsResponse(BaseModel):
     database: dict[str, Any]
     stream_worker: dict[str, Any]
     minio: dict[str, Any]
+
+
+class AdminOverviewResponse(BaseModel):
+    admin_email: str
+    total_users: int
+    total_admins: int
+    total_planes: int
+    total_flights: int
+    scheduled_flights: int
+    total_bookings: int
+    active_tickets: int

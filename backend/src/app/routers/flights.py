@@ -1,16 +1,15 @@
 import asyncio
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, timezone
+import time
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 import orjson
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 from app.core.database import get_db
 from app.core.redis import get_redis_client
-from app.core.security import get_optional_current_customer
+from app.core.security import get_optional_current_customer, require_admin
 from app.models.flight import Flight
-from app.models.flight_seat import FlightSeat
 from app.schemas.booking import (
     SeatHoldRequest,
     SeatHoldResponse,
@@ -28,25 +27,16 @@ from app.schemas.flight import (
 )
 from app.schemas.write_event import WriteAction
 from app.services.cache import cache_service
+from app.services.flight_search import (
+    AIRPORT_CITY_MAP,
+    AIRPORTS_METADATA,
+    get_airports_cached,
+    search_flights_cached,
+)
 from app.services.seat_inventory import seat_inventory
 from app.services.write_stream import write_stream_service
 
 router = APIRouter(prefix="/flights", tags=["Flights"])
-
-AIRPORTS_METADATA: list[dict[str, str]] = [
-    {"code": "JFK", "city": "New York", "name": "John F. Kennedy International Airport"},
-    {"code": "LAX", "city": "Los Angeles", "name": "Los Angeles International Airport"},
-    {"code": "ORD", "city": "Chicago", "name": "O'Hare International Airport"},
-    {"code": "DFW", "city": "Dallas", "name": "Dallas/Fort Worth International Airport"},
-    {"code": "DEN", "city": "Denver", "name": "Denver International Airport"},
-    {"code": "SFO", "city": "San Francisco", "name": "San Francisco International Airport"},
-    {"code": "SEA", "city": "Seattle", "name": "Seattle-Tacoma International Airport"},
-    {"code": "ATL", "city": "Atlanta", "name": "Hartsfield-Jackson Atlanta International Airport"},
-    {"code": "MIA", "city": "Miami", "name": "Miami International Airport"},
-    {"code": "BOS", "city": "Boston", "name": "Logan International Airport"},
-]
-
-AIRPORT_CITY_MAP: dict[str, str] = {a["code"]: a["city"] for a in AIRPORTS_METADATA}
 
 
 @router.get(
@@ -62,7 +52,8 @@ AIRPORT_CITY_MAP: dict[str, str] = {a["code"]: a["city"] for a in AIRPORTS_METAD
 async def search_flights(
     origin: str = Query(..., min_length=3, max_length=3, pattern="^[A-Za-z]{3}$", description="Departure airport 3-letter IATA code", examples=["JFK"]),
     destination: str = Query(..., min_length=3, max_length=3, pattern="^[A-Za-z]{3}$", description="Arrival airport 3-letter IATA code", examples=["LAX"]),
-    departure_date: date | None = Query(None, description="Optional flight departure date (YYYY-MM-DD)", examples=["2026-12-01"]),
+    departure_date: date | None = Query(None, description="Optional exact flight departure date (YYYY-MM-DD)", examples=["2026-12-01"]),
+    min_departure_date: date | None = Query(None, description="Optional minimum flight departure date (YYYY-MM-DD) when departure_date is omitted"),
     page: int = Query(1, ge=1, le=2_147_483_647, description="Page number (1-based)"),
     page_size: int = Query(10, ge=1, le=100, description="Items per page (max 100)"),
 ) -> Response:
@@ -73,62 +64,13 @@ async def search_flights(
     serving queries via Index-Only Scan in 2-5 ms.
     Uses lazy DB acquisition to bypass PgBouncer connection checkouts on cache hits.
     """
-    origin_u = origin.upper()
-    dest_u = destination.upper()
-    if origin_u == dest_u:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={"error": "Bad Request", "message": "Origin and destination airports must be different"},
-        )
-
-    date_str = departure_date.isoformat() if departure_date else "any"
-    cache_key = f"cache:search:{origin_u}:{dest_u}:{date_str}:p{page}:s{page_size}"
-
-    async def fetch_search_results():
-        from app.core.database import async_session_factory
-        async with async_session_factory() as session:
-            conditions = [
-                Flight.departure_airport == origin_u,
-                Flight.arrival_airport == dest_u,
-                Flight.status == "SCHEDULED",
-            ]
-            if departure_date:
-                start_dt = datetime.combine(departure_date, time.min).replace(tzinfo=timezone.utc)
-                end_dt = datetime.combine(departure_date, time.max).replace(tzinfo=timezone.utc)
-                conditions.append(Flight.departure_time >= start_dt)
-                conditions.append(Flight.departure_time <= end_dt)
-            else:
-                now_dt = datetime.now(timezone.utc)
-                conditions.append(Flight.departure_time >= now_dt)
-
-            count_stmt = select(func.count(Flight.flight_id)).where(*conditions)
-            total_res = await session.execute(count_stmt)
-            total_count = total_res.scalar() or 0
-
-            data_stmt = (
-                select(Flight)
-                .where(*conditions)
-                .order_by(Flight.departure_time.asc())
-                .offset((page - 1) * page_size)
-                .limit(page_size)
-            )
-            data_res = await session.execute(data_stmt)
-            flights = data_res.scalars().all()
-
-            return {
-                "total": total_count,
-                "page": page,
-                "page_size": page_size,
-                "results": [
-                    FlightResponse.model_validate(f).model_dump(mode="json")
-                    for f in flights
-                ],
-            }
-
-    cached_data = await cache_service.get_or_set(
-        cache_key,
-        fetch_search_results,
-        ttl=300,
+    cached_data = await search_flights_cached(
+        origin=origin,
+        destination=destination,
+        departure_date=departure_date,
+        min_departure_date=min_departure_date,
+        page=page,
+        page_size=page_size,
     )
     return Response(content=orjson.dumps(cached_data), media_type="application/json")
 
@@ -141,12 +83,7 @@ async def search_flights(
 )
 async def get_airports() -> Response:
     """Returns airport metadata cached in Redis for fast frontend autocomplete."""
-    cache_key = "cache:meta:airports"
-
-    async def fetch_airports():
-        return AIRPORTS_METADATA
-
-    data = await cache_service.get_or_set(cache_key, fetch_airports, ttl=86400)
+    data = await get_airports_cached()
     return Response(content=orjson.dumps(data), media_type="application/json")
 
 
@@ -203,12 +140,17 @@ async def get_featured_routes() -> Response:
             },
         },
         400: {"description": "Bad Request"},
+        401: {"description": "Authentication required"},
+        403: {"description": "Administrator privileges required"},
         404: {"description": "Plane not found"},
         409: {"description": "Conflict"},
     },
     summary="Schedule a flight and initialize its seats (via Redis Stream)",
 )
-async def create_flight(payload: FlightCreate) -> FlightResponse:
+async def create_flight(
+    payload: FlightCreate,
+    _: CustomerResponse = Depends(require_admin),
+) -> FlightResponse:
     """Schedule a new flight.
 
     Database writes are piped entirely through Redis Stream.
@@ -348,6 +290,7 @@ async def hold_flight_seats(
         flight_seat_ids=payload.flight_seat_ids,
         customer_id=customer_id,
         ttl_seconds=payload.hold_duration_seconds,
+        existing_hold_token=payload.hold_token,
     )
     if not ok:
         raise HTTPException(
@@ -403,6 +346,8 @@ async def release_flight_seats(
     responses={
         200: {"description": "Flight status updated successfully"},
         400: {"description": "Bad Request"},
+        401: {"description": "Authentication required"},
+        403: {"description": "Administrator privileges required"},
         404: {"description": "Flight not found"},
     },
     summary="Update flight status (via Redis Stream)",
@@ -410,6 +355,7 @@ async def release_flight_seats(
 async def update_flight_status(
     flight_id: int = Path(..., ge=1, le=9_223_372_036_854_775_807, description="Flight ID", examples=[1]),
     payload: FlightStatusUpdate = ...,
+    _: CustomerResponse = Depends(require_admin),
 ) -> dict:
     """Update flight status strictly via Redis Stream write pipeline."""
     result = await write_stream_service.dispatch_and_wait(
@@ -436,29 +382,37 @@ async def update_flight_status(
 async def stream_flight_seats(
     request: Request,
     flight_id: int = Path(..., ge=1, le=9_223_372_036_854_775_807, description="Flight ID", examples=[1]),
-    db: AsyncSession = Depends(get_db),
 ) -> StreamingResponse:
     """Streams real-time seat status updates (HELD, BOOKED, AVAILABLE) using Server-Sent Events (SSE).
 
     Backed by Redis Pub/Sub channel `flight:{flight_id}:seats:events`.
-    Emits initial connection handshake event, real-time diffs, and periodic keepalive comments.
+    Uses lazy short-lived DB verification on Redis miss so PgBouncer sessions are never held open.
+    Emits initial connection handshake event, real-time diffs, expired hold broadcasts, and 15s keepalives.
     """
-    stmt = select(Flight.flight_id).where(Flight.flight_id == flight_id)
-    res = await db.execute(stmt)
-    if not res.scalar_one_or_none():
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"error": "Not Found", "message": f"Flight {flight_id} not found"},
-        )
+    redis = get_redis_client()
+    has_flight_hash = await redis.exists(f"flight:{flight_id}:seats")
+    if not has_flight_hash:
+        from app.core.database import async_session_factory
+        async with async_session_factory() as session:
+            stmt = select(Flight.flight_id).where(Flight.flight_id == flight_id)
+            res = await session.execute(stmt)
+            if not res.scalar_one_or_none():
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail={"error": "Not Found", "message": f"Flight {flight_id} not found"},
+                )
 
     channel_name = f"flight:{flight_id}:seats:events"
 
     async def event_generator():
-        redis = get_redis_client()
-        pubsub = redis.pubsub()
+        stream_redis = get_redis_client()
+        pubsub = stream_redis.pubsub()
         await pubsub.subscribe(channel_name)
 
         try:
+            # Flush any expired holds immediately upon subscription
+            await seat_inventory.reap_expired_holds(flight_id, publish=True)
+
             connect_payload = orjson.dumps({
                 "status": "connected",
                 "flight_id": flight_id,
@@ -466,20 +420,31 @@ async def stream_flight_seats(
             }).decode("utf-8")
             yield f"event: connect\ndata: {connect_payload}\n\n"
 
+            last_keepalive = time.monotonic()
+            last_reap = time.monotonic()
+
             while True:
                 if await request.is_disconnected():
                     break
 
                 try:
                     msg = await pubsub.get_message(
-                        ignore_subscribe_messages=True, timeout=15.0
+                        ignore_subscribe_messages=True, timeout=3.0
                     )
                     if msg and msg["type"] == "message":
                         data_val = msg["data"]
                         if isinstance(data_val, bytes):
                             data_val = data_val.decode("utf-8")
                         yield f"event: seat_update\ndata: {data_val}\n\n"
-                    else:
+                        continue
+
+                    now_mono = time.monotonic()
+                    if now_mono - last_reap >= 3.0:
+                        last_reap = now_mono
+                        await seat_inventory.reap_expired_holds(flight_id, publish=True)
+
+                    if now_mono - last_keepalive >= 15.0:
+                        last_keepalive = now_mono
                         yield ": keepalive\n\n"
                 except asyncio.CancelledError:
                     break

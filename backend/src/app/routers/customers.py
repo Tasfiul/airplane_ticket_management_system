@@ -7,6 +7,8 @@ from app.core.database import get_db
 from app.core.security import get_current_customer
 from app.models.booking import Booking
 from app.models.customer import Customer
+from app.models.flight_seat import FlightSeat
+from app.models.ticket import Ticket
 from app.schemas.booking import BookingResponse
 from app.schemas.customer import (
     CustomerCreate,
@@ -153,7 +155,11 @@ async def get_my_bookings(
                 .order_by(Booking.created_at.desc())
                 .offset((page - 1) * page_size)
                 .limit(page_size)
-                .options(selectinload(Booking.tickets))
+                .options(
+                    selectinload(Booking.tickets)
+                    .selectinload(Ticket.flight_seat)
+                    .selectinload(FlightSeat.seat)
+                )
             )
             result = await session.execute(stmt)
             bookings = result.scalars().all()

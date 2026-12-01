@@ -11,6 +11,16 @@ from app.models.seat import Seat
 BASE_URL = "http://localhost:8000"
 
 
+async def _get_admin_headers(client: httpx.AsyncClient) -> dict[str, str]:
+    login_resp = await client.post(
+        "/api/v1/auth/login",
+        json={"email": settings.ADMIN_EMAIL, "password": settings.ADMIN_PASSWORD},
+    )
+    assert login_resp.status_code == 200, f"Admin login failed: {login_resp.text}"
+    token = login_resp.json()["access_token"]
+    return {"Authorization": f"Bearer {token}"}
+
+
 @pytest.mark.asyncio
 async def test_admin_create_plane_and_seats_generation():
     """Test registering an aircraft plane via Redis Stream write pipeline
@@ -27,7 +37,8 @@ async def test_admin_create_plane_and_seats_generation():
     }
 
     async with httpx.AsyncClient(base_url=BASE_URL, timeout=10.0) as client:
-        resp = await client.post("/api/v1/admin/planes", json=payload)
+        headers = await _get_admin_headers(client)
+        resp = await client.post("/api/v1/admin/planes", json=payload, headers=headers)
         assert resp.status_code == 201, f"Failed: {resp.text}"
         data = resp.json()
 
@@ -73,12 +84,13 @@ async def test_admin_create_plane_duplicate_rejection():
     }
 
     async with httpx.AsyncClient(base_url=BASE_URL, timeout=10.0) as client:
+        headers = await _get_admin_headers(client)
         # First creation succeeds
-        resp1 = await client.post("/api/v1/admin/planes", json=payload)
+        resp1 = await client.post("/api/v1/admin/planes", json=payload, headers=headers)
         assert resp1.status_code == 201
 
         # Second creation with identical tail number must fail with 400
-        resp2 = await client.post("/api/v1/admin/planes", json=payload)
+        resp2 = await client.post("/api/v1/admin/planes", json=payload, headers=headers)
         assert resp2.status_code == 400
         data2 = resp2.json()
         assert "already exists" in str(data2).lower() or "duplicate" in str(data2).lower()
@@ -92,8 +104,9 @@ async def test_admin_list_planes_cache_aside():
     await redis.delete(cache_key)
 
     async with httpx.AsyncClient(base_url=BASE_URL, timeout=10.0) as client:
+        headers = await _get_admin_headers(client)
         # First call: cache miss -> fetch from DB
-        resp1 = await client.get("/api/v1/admin/planes?page=1&page_size=15")
+        resp1 = await client.get("/api/v1/admin/planes?page=1&page_size=15", headers=headers)
         assert resp1.status_code == 200
         data1 = resp1.json()
         assert "planes" in data1
@@ -107,7 +120,7 @@ async def test_admin_list_planes_cache_aside():
         assert cached_val is not None
 
         # Second call: served from cache
-        resp2 = await client.get("/api/v1/admin/planes?page=1&page_size=15")
+        resp2 = await client.get("/api/v1/admin/planes?page=1&page_size=15", headers=headers)
         assert resp2.status_code == 200
         data2 = resp2.json()
         assert data2 == data1
@@ -117,7 +130,8 @@ async def test_admin_list_planes_cache_aside():
 async def test_admin_system_metrics():
     """Test retrieving operational system metrics."""
     async with httpx.AsyncClient(base_url=BASE_URL, timeout=10.0) as client:
-        resp = await client.get("/api/v1/admin/metrics")
+        headers = await _get_admin_headers(client)
+        resp = await client.get("/api/v1/admin/metrics", headers=headers)
         assert resp.status_code == 200
         data = resp.json()
 

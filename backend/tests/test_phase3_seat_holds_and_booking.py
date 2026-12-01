@@ -217,3 +217,283 @@ async def test_phase3_booking_async_and_confirm_lifecycle():
             await worker_task
         except asyncio.CancelledError:
             pass
+
+
+@pytest.mark.asyncio
+async def test_phase3_cancel_booking_invalidates_all_caches_and_preserves_rebooked_seats():
+    """Verify booking cancellation:
+
+    1. Invalidates customer bookings cache, booking detail cache, PNR lookup cache, and ticket cache.
+    2. Refreshing /api/v1/customers/me/bookings returns CANCELLED (never stale PAID).
+    3. Releases the seat back to AVAILABLE so another booking can reserve it.
+    4. Re-cancelling an already-cancelled booking does NOT release a seat rebooked by a newer booking.
+    5. Cancelling a non-existent booking returns 404.
+    """
+    from app.core.security import create_access_token
+
+    await stream_worker.init_consumer_group()
+    worker_task = asyncio.create_task(stream_worker.run_loop())
+
+    try:
+        async with lifespan(app):
+            async with async_session_factory() as db:
+                cust_res = await db.execute(
+                    select(Customer.customer_id, Customer.last_name).limit(1)
+                )
+                cust_row = cust_res.first()
+                assert cust_row is not None
+                customer_id, customer_last_name = cust_row
+
+                seat_res = await db.execute(
+                    select(FlightSeat.flight_seat_id, FlightSeat.flight_id)
+                    .where(FlightSeat.status == "AVAILABLE")
+                    .limit(1)
+                )
+                seat_row = seat_res.first()
+                assert seat_row is not None
+                flight_seat_id, flight_id = seat_row
+
+            token = create_access_token(subject=customer_id)
+            headers = {"Authorization": f"Bearer {token}"}
+
+            transport = ASGITransport(app=app)
+            async with AsyncClient(transport=transport, base_url="http://test") as client:
+                # 1. Create booking A
+                book_resp = await client.post(
+                    "/api/v1/bookings",
+                    json={
+                        "customer_id": customer_id,
+                        "tickets": [
+                            {
+                                "flight_seat_id": flight_seat_id,
+                                "passenger_name": "Cache Invalidation Tester",
+                                "price": "220.00",
+                            }
+                        ],
+                    },
+                )
+                assert book_resp.status_code == 201, book_resp.text
+                booking_a = book_resp.json()
+                booking_a_id = booking_a["booking_id"]
+                booking_a_code = booking_a["booking_code"]
+                ticket_a_id = booking_a["tickets"][0]["ticket_id"]
+
+                # 2. Warm ALL read caches before cancelling
+                me_resp_1 = await client.get("/api/v1/customers/me/bookings", headers=headers)
+                assert me_resp_1.status_code == 200
+                matching_1 = [b for b in me_resp_1.json() if b["booking_id"] == booking_a_id]
+                assert len(matching_1) == 1
+                assert matching_1[0]["status"] == "PAID"
+
+                get_resp_1 = await client.get(f"/api/v1/bookings/{booking_a_id}")
+                assert get_resp_1.status_code == 200
+                assert get_resp_1.json()["status"] == "PAID"
+
+                lookup_resp_1 = await client.get(
+                    f"/api/v1/bookings/lookup?booking_code={booking_a_code}"
+                )
+                assert lookup_resp_1.status_code == 200
+                assert lookup_resp_1.json()["status"] == "PAID"
+
+                lookup_lname_1 = await client.get(
+                    f"/api/v1/bookings/lookup?booking_code={booking_a_code}&last_name={customer_last_name}"
+                )
+                assert lookup_lname_1.status_code == 200
+                assert lookup_lname_1.json()["status"] == "PAID"
+
+                ticket_resp_1 = await client.get(f"/api/v1/tickets/{ticket_a_id}")
+                assert ticket_resp_1.status_code == 200
+                assert ticket_resp_1.json()["status"] == "ACTIVE"
+
+                # 3. Cancel booking A
+                cancel_resp = await client.post(f"/api/v1/bookings/{booking_a_id}/cancel")
+                assert cancel_resp.status_code == 200, cancel_resp.text
+                assert cancel_resp.json()["status"] == "CANCELLED"
+
+                # 4. All read endpoints must immediately reflect CANCELLED (no stale cache!)
+                me_resp_2 = await client.get("/api/v1/customers/me/bookings", headers=headers)
+                assert me_resp_2.status_code == 200
+                matching_2 = [b for b in me_resp_2.json() if b["booking_id"] == booking_a_id]
+                assert len(matching_2) == 1
+                assert matching_2[0]["status"] == "CANCELLED"
+                assert matching_2[0]["tickets"][0]["status"] == "CANCELLED"
+
+                get_resp_2 = await client.get(f"/api/v1/bookings/{booking_a_id}")
+                assert get_resp_2.status_code == 200
+                assert get_resp_2.json()["status"] == "CANCELLED"
+
+                lookup_resp_2 = await client.get(
+                    f"/api/v1/bookings/lookup?booking_code={booking_a_code}"
+                )
+                assert lookup_resp_2.status_code == 200
+                assert lookup_resp_2.json()["status"] == "CANCELLED"
+
+                lookup_lname_2 = await client.get(
+                    f"/api/v1/bookings/lookup?booking_code={booking_a_code}&last_name={customer_last_name}"
+                )
+                assert lookup_lname_2.status_code == 200
+                assert lookup_lname_2.json()["status"] == "CANCELLED"
+
+                ticket_resp_2 = await client.get(f"/api/v1/tickets/{ticket_a_id}")
+                assert ticket_resp_2.status_code == 200
+                assert ticket_resp_2.json()["status"] == "CANCELLED"
+
+                # 5. Rebook the released seat with Booking B
+                rebook_resp = await client.post(
+                    "/api/v1/bookings",
+                    json={
+                        "customer_id": customer_id,
+                        "tickets": [
+                            {
+                                "flight_seat_id": flight_seat_id,
+                                "passenger_name": "Rebook Passenger",
+                                "price": "240.00",
+                            }
+                        ],
+                    },
+                )
+                assert rebook_resp.status_code == 201, rebook_resp.text
+                booking_b_id = rebook_resp.json()["booking_id"]
+
+                # 6. Re-cancelling Booking A must NOT release Booking B's seat
+                recancel_resp = await client.post(f"/api/v1/bookings/{booking_a_id}/cancel")
+                assert recancel_resp.status_code == 200
+
+                async with async_session_factory() as db:
+                    fs_row = await db.get(FlightSeat, flight_seat_id)
+                    assert fs_row is not None
+                    assert fs_row.status == "BOOKED"
+
+                redis = get_redis_client()
+                redis_seat_status = await redis.hget(f"flight:{flight_id}:seats", str(flight_seat_id))
+                if redis_seat_status is not None:
+                    val = redis_seat_status.decode("utf-8") if isinstance(redis_seat_status, bytes) else redis_seat_status
+                    assert val == "BOOKED"
+
+                # Cleanup Booking B so DB seat returns to AVAILABLE
+                cleanup_resp = await client.post(f"/api/v1/bookings/{booking_b_id}/cancel")
+                assert cleanup_resp.status_code == 200
+
+                # 7. Cancelling non-existent booking returns 404
+                missing_resp = await client.post("/api/v1/bookings/999999999999/cancel")
+                assert missing_resp.status_code == 404
+    finally:
+        stream_worker.stop()
+        worker_task.cancel()
+        try:
+            await worker_task
+        except asyncio.CancelledError:
+            pass
+
+
+@pytest.mark.asyncio
+async def test_phase3_same_batch_cancel_and_rebook_preserves_redis_sync_and_rejects_invalid_id():
+    """Verify mixed micro-batch with CANCEL_BOOKING + CREATE_BOOKING on the same seat
+    keeps Postgres & Redis seat inventory synchronized (BOOKED, never AVAILABLE),
+    and invalid booking_id in cancel returns 400 without failing valid siblings.
+    """
+    from app.schemas.write_event import WriteAction, WriteEvent, WriteResultStatus
+    from app.services.seat_inventory import seat_inventory
+
+    async with lifespan(app):
+        async with async_session_factory() as db:
+            cust_id = (await db.execute(select(Customer.customer_id).limit(1))).scalar_one()
+            seat_row = (
+                await db.execute(
+                    select(FlightSeat.flight_seat_id, FlightSeat.flight_id)
+                    .where(FlightSeat.status == "AVAILABLE")
+                    .limit(1)
+                )
+            ).first()
+            assert seat_row is not None
+            flight_seat_id, flight_id = seat_row
+
+        # Warm Redis seat hash so release/reserve Lua scripts run against live hash
+        await seat_inventory.get_or_load_seat_map(flight_id)
+
+        # Create initial booking
+        ev_create1 = WriteEvent(
+            event_id=str(uuid.uuid4()),
+            action=WriteAction.CREATE_BOOKING,
+            entity="booking",
+            payload={
+                "customer_id": cust_id,
+                "tickets": [
+                    {
+                        "flight_seat_id": flight_seat_id,
+                        "passenger_name": "Initial Holder",
+                        "price": "190.00",
+                    }
+                ],
+            },
+        )
+        res1 = await stream_worker.process_event(ev_create1)
+        assert res1.status == WriteResultStatus.SUCCESS
+        booking1_id = res1.data["booking_id"]
+
+        # Execute a single batch containing:
+        # 1) Invalid cancel (booking_id=None -> 400)
+        # 2) Valid cancel of booking1_id (-> 200, releases seat)
+        # 3) New booking for the exact same flight_seat_id (-> 201, reserves seat)
+        ev_bad_cancel = WriteEvent(
+            event_id=str(uuid.uuid4()),
+            action=WriteAction.CANCEL_BOOKING,
+            entity="booking",
+            payload={"booking_id": None},
+        )
+        ev_cancel1 = WriteEvent(
+            event_id=str(uuid.uuid4()),
+            action=WriteAction.CANCEL_BOOKING,
+            entity="booking",
+            payload={"booking_id": booking1_id},
+        )
+        ev_create2 = WriteEvent(
+            event_id=str(uuid.uuid4()),
+            action=WriteAction.CREATE_BOOKING,
+            entity="booking",
+            payload={
+                "customer_id": cust_id,
+                "tickets": [
+                    {
+                        "flight_seat_id": flight_seat_id,
+                        "passenger_name": "Same Batch Rebooker",
+                        "price": "210.00",
+                    }
+                ],
+            },
+        )
+
+        batch_results = await stream_worker.execute_and_commit_batch(
+            [
+                ("m1", ev_bad_cancel.event_id, ev_bad_cancel.model_dump_json()),
+                ("m2", ev_cancel1.event_id, ev_cancel1.model_dump_json()),
+                ("m3", ev_create2.event_id, ev_create2.model_dump_json()),
+            ]
+        )
+        by_eid = {r.event_id: r for r in batch_results}
+        assert by_eid[ev_bad_cancel.event_id].status == WriteResultStatus.ERROR
+        assert by_eid[ev_bad_cancel.event_id].status_code == 400
+        assert by_eid[ev_cancel1.event_id].status == WriteResultStatus.SUCCESS
+        assert by_eid[ev_create2.event_id].status == WriteResultStatus.SUCCESS
+        booking2_id = by_eid[ev_create2.event_id].data["booking_id"]
+
+        # Both Postgres and Redis MUST show BOOKED
+        async with async_session_factory() as db:
+            fs_row = await db.get(FlightSeat, flight_seat_id)
+            assert fs_row is not None and fs_row.status == "BOOKED"
+
+        redis = get_redis_client()
+        redis_val = await redis.hget(f"flight:{flight_id}:seats", str(flight_seat_id))
+        if isinstance(redis_val, bytes):
+            redis_val = redis_val.decode("utf-8")
+        assert redis_val == "BOOKED"
+
+        # Cleanup booking2
+        ev_cleanup = WriteEvent(
+            event_id=str(uuid.uuid4()),
+            action=WriteAction.CANCEL_BOOKING,
+            entity="booking",
+            payload={"booking_id": booking2_id},
+        )
+        cleanup_res = await stream_worker.process_event(ev_cleanup)
+        assert cleanup_res.status == WriteResultStatus.SUCCESS

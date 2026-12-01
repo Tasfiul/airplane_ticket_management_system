@@ -5,6 +5,7 @@ import logging
 import time
 from typing import Any, Callable
 import uuid
+import weakref
 import asyncpg
 import bcrypt
 import orjson
@@ -101,6 +102,27 @@ class StreamWorker:
         self._buffer_queue: asyncio.Queue[list[tuple[str, str, str | None]] | None] = asyncio.Queue()
         self._consumer_task: asyncio.Task | None = None
         self._flusher_task: asyncio.Task | None = None
+        self._bg_tasks: set[asyncio.Task] = set()
+
+    _LOOP_PDF_TASKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[int, asyncio.Task]] = (
+        weakref.WeakKeyDictionary()
+    )
+    _LOOP_PDF_GEN: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[int, int]] = (
+        weakref.WeakKeyDictionary()
+    )
+
+    @classmethod
+    def _get_loop_pdf_state(cls) -> tuple[dict[int, asyncio.Task], dict[int, int]]:
+        loop = asyncio.get_running_loop()
+        tasks = cls._LOOP_PDF_TASKS.get(loop)
+        if tasks is None:
+            tasks = {}
+            cls._LOOP_PDF_TASKS[loop] = tasks
+        gens = cls._LOOP_PDF_GEN.get(loop)
+        if gens is None:
+            gens = {}
+            cls._LOOP_PDF_GEN[loop] = gens
+        return tasks, gens
 
     @staticmethod
     def _map_exception_to_status_and_message(ex: Exception) -> tuple[int, str]:
@@ -441,6 +463,7 @@ class StreamWorker:
                 p["last_name"],
                 p["email"],
                 pw_hash,
+                "USER",
                 p.get("city"),
                 p.get("postal_code"),
                 p.get("division"),
@@ -458,6 +481,7 @@ class StreamWorker:
                 "last_name",
                 "email",
                 "password_hash",
+                "role",
                 "city",
                 "postal_code",
                 "division",
@@ -484,6 +508,7 @@ class StreamWorker:
                     "first_name": p["first_name"],
                     "last_name": p["last_name"],
                     "email": email,
+                    "role": "USER",
                     "city": p.get("city"),
                     "postal_code": p.get("postal_code"),
                     "division": p.get("division"),
@@ -572,7 +597,7 @@ class StreamWorker:
                 ) AS t(customer_id, first_name, last_name, city, postal_code, division, country)
             ) AS v
             WHERE c.customer_id = v.customer_id
-            RETURNING c.customer_id, c.first_name, c.last_name, c.email, c.city, c.postal_code, c.division, c.country, c.date_of_birth, c.created_at;
+            RETURNING c.customer_id, c.first_name, c.last_name, c.email, c.role, c.city, c.postal_code, c.division, c.country, c.date_of_birth, c.created_at;
             """,
             sorted_cids,
             first_names,
@@ -593,6 +618,7 @@ class StreamWorker:
                     "first_name": row["first_name"],
                     "last_name": row["last_name"],
                     "email": row["email"],
+                    "role": row["role"],
                     "city": row["city"],
                     "postal_code": row["postal_code"],
                     "division": row["division"],
@@ -689,11 +715,15 @@ class StreamWorker:
         # 3. Lock rows in sorted primary key order to prevent deadlocks
         locked_rows = await apg_conn.fetch(
             """
-            SELECT flight_seat_id, flight_id, seat_id, status
-            FROM flight_seat
-            WHERE flight_seat_id = ANY($1::bigint[])
-            ORDER BY flight_seat_id
-            FOR UPDATE;
+            SELECT fs.flight_seat_id, fs.flight_id, fs.seat_id, fs.status,
+                   s.seat_number, s.seat_class,
+                   fl.flight_number, fl.departure_airport, fl.arrival_airport, fl.departure_time
+            FROM flight_seat fs
+            JOIN seat s ON fs.seat_id = s.seat_id
+            JOIN flight fl ON fs.flight_id = fl.flight_id
+            WHERE fs.flight_seat_id = ANY($1::bigint[])
+            ORDER BY fs.flight_seat_id
+            FOR UPDATE OF fs;
             """,
             all_requested_seat_ids,
         )
@@ -833,11 +863,14 @@ class StreamWorker:
 
         ticket_records = []
         tickets_by_booking: dict[int, list[dict[str, Any]]] = {}
+        pdf_tickets_by_booking: dict[int, list[dict[str, Any]]] = {}
         t_idx = 0
 
         for b in valid_bookings:
             b_id = b["booking_id"]
+            b_code = b["booking_code"]
             tickets_by_booking[b_id] = []
+            pdf_tickets_by_booking[b_id] = []
             for item in b["payload"]["tickets"]:
                 t_id = t_seq[t_idx]["id"]
                 t_idx += 1
@@ -856,14 +889,34 @@ class StreamWorker:
                     now_dt,
                 ))
 
-                tickets_by_booking[b_id].append({
+                s_row = seats_map.get(fs_id)
+                t_dict = {
                     "ticket_id": t_id,
                     "booking_id": b_id,
                     "flight_seat_id": fs_id,
+                    "seat_number": s_row["seat_number"] if s_row else None,
+                    "cabin_class": s_row["seat_class"] if s_row else None,
                     "passenger_name": p_name,
                     "price": str(price),
                     "status": "ACTIVE",
                     "issued_at": now_dt.isoformat(),
+                }
+                tickets_by_booking[b_id].append(t_dict)
+                pdf_tickets_by_booking[b_id].append({
+                    **t_dict,
+                    "booking_code": b_code,
+                    "flight_number": s_row["flight_number"] if s_row else "N/A",
+                    "departure_airport": (s_row["departure_airport"] or "").strip()
+                    if s_row and s_row["departure_airport"]
+                    else "N/A",
+                    "arrival_airport": (s_row["arrival_airport"] or "").strip()
+                    if s_row and s_row["arrival_airport"]
+                    else "N/A",
+                    "departure_time": (
+                        s_row["departure_time"].isoformat()
+                        if s_row and s_row["departure_time"]
+                        else None
+                    ),
                 })
 
         await apg_conn.copy_records_to_table(
@@ -904,17 +957,18 @@ class StreamWorker:
             cid = b["payload"]["customer_id"]
             hold_token = b["payload"].get("hold_token")
             if hold_token:
-                post_commit_actions.append(
-                    lambda tok=hold_token: seat_inventory.confirm_held_seats_atomic(tok)
-                )
+                for tok in [t.strip() for t in str(hold_token).split(",") if t.strip()]:
+                    post_commit_actions.append(
+                        lambda t=tok: seat_inventory.confirm_held_seats_atomic(t)
+                    )
             post_commit_actions.append(
                 lambda c_id=cid: cache_service.delete_pattern(f"cache:customer:{c_id}:bookings:*")
             )
-            t_items = tickets_by_booking.get(b_id, [])
-            if (b.get("status") or "PAID") == "PAID" and t_items:
+            pdf_items = pdf_tickets_by_booking.get(b_id, [])
+            if (b.get("status") or "PAID") == "PAID" and pdf_items:
                 b_code = b["booking_code"]
                 post_commit_actions.append(
-                    lambda code=b_code, items=list(t_items): self._schedule_ticket_pdf_uploads(code, items)
+                    lambda code=b_code, items=list(pdf_items): self._schedule_ticket_pdf_uploads(code, items)
                 )
             results[eid] = WriteResult(
                 event_id=eid,
@@ -951,13 +1005,37 @@ class StreamWorker:
             return {}
 
         results: dict[str, WriteResult] = {}
-        booking_ids = [it["booking_id"] for it in items]
+        normalized_items: list[dict[str, Any]] = []
+        booking_ids: list[int] = []
+        for it in items:
+            eid = it["event_id"]
+            raw_bid = it.get("booking_id")
+            if raw_bid is None and isinstance(it.get("payload"), dict):
+                raw_bid = it["payload"].get("booking_id")
+            try:
+                bid = int(raw_bid) if raw_bid is not None else 0
+            except (TypeError, ValueError):
+                bid = 0
+            if bid <= 0:
+                results[eid] = WriteResult(
+                    event_id=eid,
+                    status=WriteResultStatus.ERROR,
+                    error="booking_id must be a positive integer",
+                    status_code=400,
+                )
+            else:
+                normalized_items.append({"event_id": eid, "booking_id": bid})
+                booking_ids.append(bid)
+
+        if not booking_ids:
+            return results
+
         sorted_booking_ids = sorted(list(set(booking_ids)))
 
         # Lock bookings in sorted primary key order
         locked_bookings = await apg_conn.fetch(
             """
-            SELECT booking_id, status
+            SELECT booking_id, customer_id, booking_code, status
             FROM booking
             WHERE booking_id = ANY($1::bigint[])
             ORDER BY booking_id
@@ -968,7 +1046,7 @@ class StreamWorker:
         found_bookings = {r["booking_id"]: r for r in locked_bookings}
 
         valid_items = []
-        for it in items:
+        for it in normalized_items:
             eid = it["event_id"]
             bid = it["booking_id"]
             if bid not in found_bookings:
@@ -976,7 +1054,7 @@ class StreamWorker:
                     event_id=eid,
                     status=WriteResultStatus.ERROR,
                     error=f"Booking {bid} not found",
-                    status_code=400,
+                    status_code=404,
                 )
             else:
                 valid_items.append(it)
@@ -1014,9 +1092,8 @@ class StreamWorker:
         for tr in ticket_rows:
             tickets_by_booking.setdefault(tr["booking_id"], []).append(tr)
 
-        active_ticket_ids = sorted(
-            [r["ticket_id"] for r in ticket_rows if r["status"] != "CANCELLED"]
-        )
+        active_tickets = [r for r in ticket_rows if r["status"] != "CANCELLED"]
+        active_ticket_ids = sorted([r["ticket_id"] for r in active_tickets])
         if active_ticket_ids:
             await apg_conn.execute(
                 """
@@ -1031,7 +1108,9 @@ class StreamWorker:
             )
 
         # 3. Bulk update flight_seat back to AVAILABLE via UNNEST (sorted by ID)
-        all_seat_ids = sorted(list(set(r["flight_seat_id"] for r in ticket_rows)))
+        # Only release seats belonging to tickets that were active (not already cancelled)
+        all_seat_ids = sorted(list(set(r["flight_seat_id"] for r in active_tickets)))
+        flight_seats_map: dict[int, list[int]] = {}
         if all_seat_ids:
             await apg_conn.execute(
                 """
@@ -1054,7 +1133,6 @@ class StreamWorker:
                 """,
                 all_seat_ids,
             )
-            flight_seats_map: dict[int, list[int]] = {}
             for fr in flight_res:
                 flight_seats_map.setdefault(fr["flight_id"], []).append(
                     fr["flight_seat_id"]
@@ -1065,10 +1143,63 @@ class StreamWorker:
                     lambda f=fid, s=sids: seat_inventory.release_seats_atomic(f, s)
                 )
 
+        # 4. Invalidate all affected Redis caches post-commit
+        keys_to_delete: list[str] = []
         for bid in valid_bids:
+            keys_to_delete.append(f"cache:booking:{bid}")
+        for tr in ticket_rows:
+            keys_to_delete.append(f"cache:ticket:{tr['ticket_id']}")
+        for fid in flight_seats_map:
+            keys_to_delete.append(f"cache:flight:{fid}")
+
+        if keys_to_delete or active_ticket_ids:
+            async def _invalidate_and_mark_cancelled(
+                ks: list[str] = keys_to_delete,
+                tids: list[int] = active_ticket_ids,
+            ) -> None:
+                redis = get_redis_client()
+                pipe = redis.pipeline(transaction=False)
+                if ks:
+                    pipe.delete(*ks)
+                for tid in tids:
+                    pipe.set(f"ticket_pdf_cancelled:{tid}", "1", ex=60)
+                await pipe.execute()
+
+            post_commit_actions.append(_invalidate_and_mark_cancelled)
+
+        customer_ids = {
+            found_bookings[bid]["customer_id"]
+            for bid in valid_bids
+            if found_bookings[bid].get("customer_id") is not None
+        }
+        for cid in customer_ids:
             post_commit_actions.append(
-                lambda b=bid: cache_service.delete(f"cache:booking:{b}")
+                lambda c_id=cid: cache_service.delete_pattern(f"cache:customer:{c_id}:bookings:*")
             )
+
+        booking_codes = {
+            str(found_bookings[bid]["booking_code"]).strip().upper()
+            for bid in valid_bids
+            if found_bookings[bid].get("booking_code")
+        }
+        for b_code in booking_codes:
+            post_commit_actions.append(
+                lambda code=b_code: cache_service.delete(f"cache:booking:lookup:{code}")
+            )
+            post_commit_actions.append(
+                lambda code=b_code: cache_service.delete_pattern(f"cache:booking:lookup:{code}:*")
+            )
+
+        if active_tickets:
+            cancel_pdf_targets = [
+                (str(found_bookings[r["booking_id"]]["booking_code"]), int(r["ticket_id"]))
+                for r in active_tickets
+                if r["booking_id"] in found_bookings and found_bookings[r["booking_id"]].get("booking_code")
+            ]
+            if cancel_pdf_targets:
+                post_commit_actions.append(
+                    lambda targets=cancel_pdf_targets: self._schedule_ticket_pdf_deletions(targets)
+                )
 
         for it in valid_items:
             eid = it["event_id"]
@@ -1106,18 +1237,27 @@ class StreamWorker:
             return {}
 
         results: dict[str, WriteResult] = {}
+        normalized_items: list[dict[str, Any]] = []
         booking_ids: list[int] = []
         for it in items:
-            bid = it.get("booking_id") or it.get("payload", {}).get("booking_id")
-            if not bid:
-                results[it["event_id"]] = WriteResult(
-                    event_id=it["event_id"],
+            eid = it["event_id"]
+            raw_bid = it.get("booking_id")
+            if raw_bid is None and isinstance(it.get("payload"), dict):
+                raw_bid = it["payload"].get("booking_id")
+            try:
+                bid = int(raw_bid) if raw_bid is not None else 0
+            except (TypeError, ValueError):
+                bid = 0
+            if bid <= 0:
+                results[eid] = WriteResult(
+                    event_id=eid,
                     status=WriteResultStatus.ERROR,
-                    error="booking_id is required",
+                    error="booking_id must be a positive integer",
                     status_code=400,
                 )
             else:
-                booking_ids.append(int(bid))
+                normalized_items.append({**it, "booking_id": bid})
+                booking_ids.append(bid)
 
         if not booking_ids:
             return results
@@ -1140,10 +1280,10 @@ class StreamWorker:
         valid_items: list[dict[str, Any]] = []
         bids_to_update: list[int] = []
 
-        for it in items:
+        for it in normalized_items:
             eid = it["event_id"]
-            bid = it.get("booking_id") or it.get("payload", {}).get("booking_id")
-            if not bid or int(bid) not in bookings_map:
+            bid = it["booking_id"]
+            if bid not in bookings_map:
                 results[eid] = WriteResult(
                     event_id=eid,
                     status=WriteResultStatus.ERROR,
@@ -1152,7 +1292,7 @@ class StreamWorker:
                 )
                 continue
 
-            b_row = bookings_map[int(bid)]
+            b_row = bookings_map[bid]
             current_status = b_row["status"]
 
             if current_status in ("CANCELLED", "REFUNDED"):
@@ -1166,7 +1306,7 @@ class StreamWorker:
 
             valid_items.append(it)
             if current_status == "PENDING":
-                bids_to_update.append(int(bid))
+                bids_to_update.append(bid)
 
         if not valid_items:
             return results
@@ -1200,31 +1340,54 @@ class StreamWorker:
             )
 
         # 4. Fetch all tickets for all valid bookings
-        all_valid_bids = sorted(list(set(
-            int(it.get("booking_id") or it.get("payload", {}).get("booking_id"))
-            for it in valid_items
-        )))
+        all_valid_bids = sorted(list(set(it["booking_id"] for it in valid_items)))
         ticket_rows = await apg_conn.fetch(
             """
-            SELECT ticket_id, booking_id, flight_seat_id, passenger_name, price, status, ticket_url, issued_at
-            FROM ticket
-            WHERE booking_id = ANY($1::bigint[])
-            ORDER BY ticket_id;
+            SELECT t.ticket_id, t.booking_id, t.flight_seat_id, t.passenger_name,
+                   t.price, t.status, t.ticket_url, t.issued_at,
+                   s.seat_number, s.seat_class AS cabin_class,
+                   fl.flight_number, fl.departure_airport, fl.arrival_airport, fl.departure_time
+            FROM ticket t
+            JOIN flight_seat fs ON t.flight_seat_id = fs.flight_seat_id
+            JOIN seat s ON fs.seat_id = s.seat_id
+            JOIN flight fl ON fs.flight_id = fl.flight_id
+            WHERE t.booking_id = ANY($1::bigint[])
+            ORDER BY t.ticket_id;
             """,
             all_valid_bids,
         )
 
         tickets_by_booking: dict[int, list[dict[str, Any]]] = {}
+        pdf_tickets_by_booking: dict[int, list[dict[str, Any]]] = {}
         for tr in ticket_rows:
-            tickets_by_booking.setdefault(tr["booking_id"], []).append({
+            t_bid = tr["booking_id"]
+            b_code = bookings_map[t_bid]["booking_code"]
+            t_dict = {
                 "ticket_id": tr["ticket_id"],
-                "booking_id": tr["booking_id"],
+                "booking_id": t_bid,
                 "flight_seat_id": tr["flight_seat_id"],
+                "seat_number": tr["seat_number"],
+                "cabin_class": tr["cabin_class"],
                 "passenger_name": tr["passenger_name"],
                 "price": str(tr["price"]),
                 "status": tr["status"],
                 "ticket_url": tr["ticket_url"],
                 "issued_at": tr["issued_at"].isoformat() if tr["issued_at"] else None,
+            }
+            tickets_by_booking.setdefault(t_bid, []).append(t_dict)
+            pdf_tickets_by_booking.setdefault(t_bid, []).append({
+                **t_dict,
+                "booking_code": b_code,
+                "flight_number": tr["flight_number"],
+                "departure_airport": (tr["departure_airport"] or "").strip()
+                if tr["departure_airport"]
+                else "N/A",
+                "arrival_airport": (tr["arrival_airport"] or "").strip()
+                if tr["arrival_airport"]
+                else "N/A",
+                "departure_time": (
+                    tr["departure_time"].isoformat() if tr["departure_time"] else None
+                ),
             })
 
         # 5. Build cache invalidation and post-commit hooks
@@ -1232,11 +1395,16 @@ class StreamWorker:
         for bid in all_valid_bids:
             b_row = bookings_map[bid]
             cid = b_row["customer_id"]
+            b_code = b_row["booking_code"]
             keys_to_delete.append(f"cache:booking:{bid}")
-            keys_to_delete.append(f"cache:booking:lookup:{b_row['booking_code']}*")
+            post_commit_actions.append(
+                lambda code=b_code: cache_service.delete_pattern(f"cache:booking:lookup:{code}*")
+            )
             post_commit_actions.append(
                 lambda c_id=cid: cache_service.delete_pattern(f"cache:customer:{c_id}:bookings:*")
             )
+        for tr in ticket_rows:
+            keys_to_delete.append(f"cache:ticket:{tr['ticket_id']}")
 
         if keys_to_delete:
             post_commit_actions.append(
@@ -1254,13 +1422,14 @@ class StreamWorker:
         # 6. Build response results & schedule post-commit PDF generation
         for it in valid_items:
             eid = it["event_id"]
-            bid = int(it.get("booking_id") or it.get("payload", {}).get("booking_id"))
+            bid = it["booking_id"]
             b_row = bookings_map[bid]
             t_items = tickets_by_booking.get(bid, [])
-            if t_items:
+            pdf_items = pdf_tickets_by_booking.get(bid, [])
+            if pdf_items:
                 b_code = b_row["booking_code"]
                 post_commit_actions.append(
-                    lambda code=b_code, items=list(t_items): self._schedule_ticket_pdf_uploads(code, items)
+                    lambda code=b_code, items=list(pdf_items): self._schedule_ticket_pdf_uploads(code, items)
                 )
             results[eid] = WriteResult(
                 event_id=eid,
@@ -1280,17 +1449,68 @@ class StreamWorker:
 
         return results
 
+    def _enqueue_ticket_pdf_task(self, ticket_id: int, runner: Callable[[int, asyncio.Task | None], Any]) -> None:
+        """Schedules a per-ticket background task with strong reference tracking and sequential ordering."""
+        tasks_map, gen_map = self._get_loop_pdf_state()
+        gen = gen_map.get(ticket_id, 0) + 1
+        gen_map[ticket_id] = gen
+        prev_task = tasks_map.get(ticket_id)
+
+        task = asyncio.create_task(runner(gen, prev_task))
+        self._bg_tasks.add(task)
+        tasks_map[ticket_id] = task
+
+        def _cleanup(done_task: asyncio.Task) -> None:
+            self._bg_tasks.discard(done_task)
+            if tasks_map.get(ticket_id) is done_task:
+                tasks_map.pop(ticket_id, None)
+                if gen_map.get(ticket_id) == gen:
+                    gen_map.pop(ticket_id, None)
+
+        task.add_done_callback(_cleanup)
+
     def _schedule_ticket_pdf_uploads(self, booking_code: str, tickets: list[dict[str, Any]]) -> None:
         """Schedules background in-memory rendering and MinIO upload for purchased tickets.
 
-        Runs completely decoupled from DB transaction via asyncio.create_task and to_thread.
+        Runs completely decoupled from DB transaction while preserving per-ticket ordering.
         """
+        _, gen_map = self._get_loop_pdf_state()
         for t in tickets:
             tid = t.get("ticket_id")
             if tid:
-                asyncio.create_task(
-                    asyncio.to_thread(self._render_and_upload_ticket_pdf_sync, booking_code, tid, t)
-                )
+                ticket_id = int(tid)
+                payload = t if t.get("booking_code") else {**t, "booking_code": booking_code}
+
+                async def _upload_runner(
+                    expected_gen: int,
+                    prev_task: asyncio.Task | None,
+                    b_code: str = booking_code,
+                    t_id: int = ticket_id,
+                    t_payload: dict[str, Any] = payload,
+                    g_map: dict[int, int] = gen_map,
+                ) -> None:
+                    if prev_task and not prev_task.done():
+                        await asyncio.gather(prev_task, return_exceptions=True)
+                    if g_map.get(t_id) != expected_gen:
+                        return
+                    try:
+                        if await get_redis_client().exists(f"ticket_pdf_cancelled:{t_id}"):
+                            return
+                    except Exception:
+                        pass
+                    await asyncio.to_thread(self._render_and_upload_ticket_pdf_sync, b_code, t_id, t_payload)
+                    try:
+                        if await get_redis_client().exists(f"ticket_pdf_cancelled:{t_id}"):
+                            await asyncio.to_thread(
+                                minio_service.delete_ticket_pdf,
+                                b_code,
+                                t_id,
+                                skip_if_status="CANCELLED",
+                            )
+                    except Exception:
+                        pass
+
+                self._enqueue_ticket_pdf_task(ticket_id, _upload_runner)
 
     def _render_and_upload_ticket_pdf_sync(
         self, booking_code: str, ticket_id: int, ticket_data: dict[str, Any]
@@ -1298,9 +1518,41 @@ class StreamWorker:
         """Renders boarding pass PDF in memory and uploads to MinIO vault."""
         try:
             pdf_bytes = minio_service.generate_boarding_pass_pdf(ticket_data)
-            minio_service.upload_ticket_pdf(booking_code, ticket_id, pdf_bytes)
+            meta = minio_service.build_ticket_pdf_metadata(ticket_data.get("status"))
+            minio_service.upload_ticket_pdf(booking_code, ticket_id, pdf_bytes, metadata=meta)
         except Exception as e:
             logger.warning(f"Background MinIO PDF upload failed for ticket {ticket_id}: {e}")
+
+    def _schedule_ticket_pdf_deletions(self, targets: list[tuple[str, int]]) -> None:
+        """Asynchronously removes stale ACTIVE ticket PDFs from MinIO after booking cancellation."""
+        for booking_code, ticket_id in targets:
+            t_id = int(ticket_id)
+
+            async def _delete_runner(
+                expected_gen: int,
+                prev_task: asyncio.Task | None,
+                b_code: str = booking_code,
+                tid: int = t_id,
+            ) -> None:
+                if prev_task and not prev_task.done():
+                    await asyncio.gather(prev_task, return_exceptions=True)
+                await asyncio.to_thread(
+                    minio_service.delete_ticket_pdf,
+                    b_code,
+                    tid,
+                    skip_if_status="CANCELLED",
+                )
+
+            self._enqueue_ticket_pdf_task(t_id, _delete_runner)
+
+    async def wait_background_tasks(self, timeout: float = 5.0) -> None:
+        """Waits up to `timeout` seconds for any in-flight background PDF tasks to complete."""
+        pending = [t for t in list(self._bg_tasks) if not t.done()]
+        if not pending:
+            return
+        _, still_pending = await asyncio.wait(pending, timeout=timeout)
+        for t in still_pending:
+            t.cancel()
 
     async def _bulk_create_flight(
         self,
@@ -1710,7 +1962,10 @@ class StreamWorker:
         t_pre_start = time.perf_counter()
 
         for msg_id, event_id, data_str in batch:
-            ack_ids.append(msg_id)
+            if msg_id and "-" in msg_id:
+                parts = msg_id.split("-", 1)
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    ack_ids.append(msg_id)
             if not data_str:
                 continue
             try:
@@ -1768,6 +2023,7 @@ class StreamWorker:
         t_tx_start_wall = datetime.now(timezone.utc)
         self.on_tx_start(batch, t_tx_start_perf, t_tx_start_wall)
 
+        cancel_post_commit_actions: list[Callable[[], Any]] = []
         post_commit_actions: list[Callable[[], Any]] = []
 
         try:
@@ -1819,7 +2075,7 @@ class StreamWorker:
                         res = await self._bulk_cancel_booking(
                             apg_conn,
                             events_by_action[WriteAction.CANCEL_BOOKING],
-                            post_commit_actions,
+                            cancel_post_commit_actions,
                         )
                         results_map.update(res)
 
@@ -1854,6 +2110,8 @@ class StreamWorker:
             logger.exception(
                 f"Transaction failed during execute_and_commit_batch: {tx_ex}"
             )
+            cancel_post_commit_actions.clear()
+            post_commit_actions.clear()
             # Fallback: if multi-item batch failed, process each unhandled event individually
             if len(batch) > 1:
                 for msg_id, event_id, raw_data in batch:
@@ -1864,10 +2122,18 @@ class StreamWorker:
                             raise ValueError("Empty event data")
                         parsed = orjson.loads(raw_data)
                         ev = WriteEvent.model_validate(parsed)
+                        single_post_commit: list[Callable[[], Any]] = []
                         async with async_session_factory() as single_sess:
                             async with single_sess.begin():
-                                res = await self.process_event_in_session(single_sess, ev)
+                                res = await self.process_event_in_session(
+                                    single_sess, ev, post_commit_actions=single_post_commit
+                                )
                                 results_map[event_id] = res
+                        if res.status == WriteResultStatus.SUCCESS and single_post_commit:
+                            if ev.action == WriteAction.CANCEL_BOOKING:
+                                cancel_post_commit_actions.extend(single_post_commit)
+                            else:
+                                post_commit_actions.extend(single_post_commit)
                     except Exception as single_ex:
                         status_code, err_msg = self._map_exception_to_status_and_message(single_ex)
                         results_map[event_id] = WriteResult(
@@ -1907,10 +2173,13 @@ class StreamWorker:
             )
             self.on_item_processed(event_id, res, t_start, t_end, msg_id)
 
-        # 1. Execute post-commit tasks (Redis cache invalidation & Lua updates)
-        if post_commit_actions:
+        # 1. Execute post-commit tasks in phase order:
+        # cancellations/seat releases complete before new seat reservations/confirmations.
+        for phase_actions in (cancel_post_commit_actions, post_commit_actions):
+            if not phase_actions:
+                continue
             tasks = []
-            for act in post_commit_actions:
+            for act in phase_actions:
                 try:
                     res = act()
                     if asyncio.iscoroutine(res):
@@ -1941,14 +2210,19 @@ class StreamWorker:
         return ordered_results
 
     async def process_event_in_session(
-        self, session: Any, event: WriteEvent
+        self,
+        session: Any,
+        event: WriteEvent,
+        post_commit_actions: list[Callable[[], Any]] | None = None,
     ) -> WriteResult:
         """Process a single event within an already-opened database session using bulk patterns."""
         conn = await session.connection()
         raw = await conn.get_raw_connection()
         apg_conn = raw.driver_connection
 
-        post_commit_actions: list[Callable[[], Any]] = []
+        defer_post_commit = post_commit_actions is not None
+        if post_commit_actions is None:
+            post_commit_actions = []
         try:
             match event.action:
                 case WriteAction.CREATE_CUSTOMER:
@@ -2041,7 +2315,7 @@ class StreamWorker:
                         status_code=400,
                     )
 
-            if post_commit_actions:
+            if not defer_post_commit and post_commit_actions:
                 tasks = []
                 for act in post_commit_actions:
                     try:

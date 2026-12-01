@@ -8,9 +8,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.database import async_engine, get_db
 from app.core.redis import get_redis_client
+from app.core.security import require_admin
+from app.models.booking import Booking
+from app.models.customer import Customer
+from app.models.flight import Flight
 from app.models.plane import Plane
+from app.models.ticket import Ticket
+from app.schemas.customer import CustomerResponse
 from app.schemas.plane import (
     AdminMetricsResponse,
+    AdminOverviewResponse,
     PlaneCreate,
     PlaneListResponse,
     PlaneResponse,
@@ -31,10 +38,15 @@ router = APIRouter(prefix="/admin", tags=["Admin & Fleet"])
     responses={
         201: {"model": PlaneResponse, "description": "Aircraft plane registered successfully"},
         400: {"description": "Bad Request or Plane with tail number already exists"},
+        401: {"description": "Authentication required"},
+        403: {"description": "Administrator privileges required"},
     },
     summary="Register new aircraft plane & generate seat layout (via Redis Stream)",
 )
-async def create_plane(payload: PlaneCreate) -> PlaneResponse:
+async def create_plane(
+    payload: PlaneCreate,
+    _: CustomerResponse = Depends(require_admin),
+) -> PlaneResponse:
     """Register a new physical aircraft and generate its seat layout.
 
     Follows the strict architectural guarantee: database writes are dispatched
@@ -53,11 +65,17 @@ async def create_plane(payload: PlaneCreate) -> PlaneResponse:
     "/planes",
     response_model=PlaneListResponse,
     operation_id="list_planes",
+    responses={
+        200: {"model": PlaneListResponse, "description": "Paginated aircraft fleet catalog"},
+        401: {"description": "Authentication required"},
+        403: {"description": "Administrator privileges required"},
+    },
     summary="List fleet aircraft planes (Cache-Aside)",
 )
 async def list_planes(
     page: int = Query(1, ge=1, le=2_147_483_647, description="Page number (1-based)"),
     page_size: int = Query(20, ge=1, le=100, description="Items per page (max 100)"),
+    _: CustomerResponse = Depends(require_admin),
 ) -> Response:
     """Retrieve paginated aircraft planes from the fleet catalog using Cache-Aside.
 
@@ -107,9 +125,17 @@ async def list_planes(
     "/metrics",
     response_model=AdminMetricsResponse,
     operation_id="get_system_metrics",
+    responses={
+        200: {"model": AdminMetricsResponse, "description": "Real-time operational health metrics"},
+        401: {"description": "Authentication required"},
+        403: {"description": "Administrator privileges required"},
+    },
     summary="System metrics: Redis Stream lag, PgBouncer pool, and MinIO health",
 )
-async def get_system_metrics(db: AsyncSession = Depends(get_db)) -> AdminMetricsResponse:
+async def get_system_metrics(
+    db: AsyncSession = Depends(get_db),
+    _: CustomerResponse = Depends(require_admin),
+) -> AdminMetricsResponse:
     """Inspect real-time operational health and metrics:
 
     - Redis Stream queue depth, undelivered backlog lag, and memory usage.
@@ -212,4 +238,48 @@ async def get_system_metrics(db: AsyncSession = Depends(get_db)) -> AdminMetrics
         database=db_metrics,
         stream_worker=worker_metrics,
         minio=minio_metrics,
+    )
+
+
+@router.get(
+    "/overview",
+    response_model=AdminOverviewResponse,
+    operation_id="get_admin_overview",
+    responses={
+        200: {"model": AdminOverviewResponse, "description": "Admin platform overview"},
+        401: {"description": "Authentication required"},
+        403: {"description": "Administrator privileges required"},
+    },
+    summary="Admin-only platform operational summary",
+)
+async def get_admin_overview(
+    admin_user: CustomerResponse = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> AdminOverviewResponse:
+    """Strictly protected admin-only overview endpoint returning platform counts."""
+    total_users = (
+        await db.execute(select(func.count(Customer.customer_id)).where(Customer.role == "USER"))
+    ).scalar() or 0
+    total_admins = (
+        await db.execute(select(func.count(Customer.customer_id)).where(Customer.role == "ADMIN"))
+    ).scalar() or 0
+    total_planes = (await db.execute(select(func.count(Plane.plane_id)))).scalar() or 0
+    total_flights = (await db.execute(select(func.count(Flight.flight_id)))).scalar() or 0
+    scheduled_flights = (
+        await db.execute(select(func.count(Flight.flight_id)).where(Flight.status == "SCHEDULED"))
+    ).scalar() or 0
+    total_bookings = (await db.execute(select(func.count(Booking.booking_id)))).scalar() or 0
+    active_tickets = (
+        await db.execute(select(func.count(Ticket.ticket_id)).where(Ticket.status == "ACTIVE"))
+    ).scalar() or 0
+
+    return AdminOverviewResponse(
+        admin_email=admin_user.email,
+        total_users=total_users,
+        total_admins=total_admins,
+        total_planes=total_planes,
+        total_flights=total_flights,
+        scheduled_flights=scheduled_flights,
+        total_bookings=total_bookings,
+        active_tickets=active_tickets,
     )

@@ -14,12 +14,15 @@ from app.core.rate_limiter import SlidingWindowRateLimiter, rate_limiter
 from app.core.redis import close_redis_pool, get_redis_client
 from app.routers import (
     admin_router,
+    assistant_router,
     auth_router,
     bookings_router,
     customers_router,
     flights_router,
     tickets_router,
 )
+from app.services.admin_seed import ensure_admin_user_startup
+from app.services.gemini_client import gemini_client
 from app.services.minio_storage import minio_service
 from app.services.stream_worker import stream_worker
 
@@ -36,6 +39,9 @@ async def lifespan(app: FastAPI):
     # Initialize MinIO document vault
     logger.info("Verifying MinIO document vault...")
     minio_service.ensure_bucket_exists()
+
+    # Ensure .env admin user exists
+    await ensure_admin_user_startup()
 
     worker_task = None
     if settings.RUN_EMBEDDED_WORKER:
@@ -62,6 +68,7 @@ async def lifespan(app: FastAPI):
         except asyncio.CancelledError:
             pass
 
+    await gemini_client.close()
     await close_redis_pool()
     await async_engine.dispose()
     logger.info("Cleanup complete.")
@@ -279,3 +286,4 @@ app.include_router(flights_router, prefix=api_v1_prefix)
 app.include_router(bookings_router, prefix=api_v1_prefix)
 app.include_router(tickets_router, prefix=api_v1_prefix)
 app.include_router(admin_router, prefix=api_v1_prefix)
+app.include_router(assistant_router, prefix=api_v1_prefix)

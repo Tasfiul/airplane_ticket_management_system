@@ -248,6 +248,7 @@ services:
     volumes:
       - ./nginx/nginx.conf.template:/etc/nginx/nginx.conf.template:ro
       - ./nginx/templates/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ../frontend/dist:/usr/share/nginx/html:ro
       - ./nginx/docker-entrypoint.d/18-envsubst-nginx-conf.sh:/docker-entrypoint.d/18-envsubst-nginx-conf.sh:ro
     depends_on:
       api:

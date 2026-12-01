@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.database import get_db
 from app.models.customer import Customer
+from app.models.enums import CustomerRole
 from app.schemas.customer import CustomerResponse
 from app.services.cache import cache_service
 
@@ -165,4 +166,19 @@ async def get_optional_current_customer(
         return await get_current_customer(token=token)
     except HTTPException:
         return None
+
+
+async def require_admin(
+    current_customer: CustomerResponse = Depends(get_current_customer),
+) -> CustomerResponse:
+    """Require an authenticated administrator account (role == 'ADMIN')."""
+    if current_customer.role != CustomerRole.ADMIN:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "Forbidden",
+                "message": "Administrator privileges required",
+            },
+        )
+    return current_customer
 

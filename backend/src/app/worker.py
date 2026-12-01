@@ -123,6 +123,13 @@ class WorkerManager:
             for t in pending:
                 t.cancel()
 
+        # Drain any pending post-commit background MinIO PDF uploads/deletes
+        if self.worker_instances:
+            await asyncio.gather(
+                *(w.wait_background_tasks(timeout=5.0) for w in self.worker_instances),
+                return_exceptions=True,
+            )
+
         try:
             if HEALTHCHECK_FILE.exists():
                 HEALTHCHECK_FILE.unlink()

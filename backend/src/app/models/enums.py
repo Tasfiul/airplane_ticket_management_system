@@ -31,3 +31,8 @@ class TicketStatus(StrEnum):
     ACTIVE = "ACTIVE"
     CANCELLED = "CANCELLED"
     REFUNDED = "REFUNDED"
+
+
+class CustomerRole(StrEnum):
+    USER = "USER"
+    ADMIN = "ADMIN"

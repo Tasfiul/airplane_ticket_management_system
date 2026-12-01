@@ -1,5 +1,6 @@
+import asyncio
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response, status
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 import orjson
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -44,7 +45,11 @@ async def get_ticket(
     async def fetch_from_db():
         from app.core.database import async_session_factory
         async with async_session_factory() as session:
-            stmt = select(Ticket).where(Ticket.ticket_id == ticket_id)
+            stmt = (
+                select(Ticket)
+                .where(Ticket.ticket_id == ticket_id)
+                .options(selectinload(Ticket.flight_seat).selectinload(FlightSeat.seat))
+            )
             res = await session.execute(stmt)
             ticket = res.scalar_one_or_none()
             if not ticket:
@@ -93,6 +98,7 @@ async def download_ticket_pdf(
         .options(
             selectinload(Ticket.booking),
             selectinload(Ticket.flight_seat).selectinload(FlightSeat.flight),
+            selectinload(Ticket.flight_seat).selectinload(FlightSeat.seat),
         )
     )
     res = await db.execute(stmt)
@@ -105,26 +111,39 @@ async def download_ticket_pdf(
 
     booking_code = ticket.booking.booking_code if ticket.booking else "TICKETS"
     object_key = f"tickets/{booking_code}/{ticket_id}.pdf"
+    expected_status = str(ticket.status).strip().upper() if ticket.status else "ACTIVE"
 
-    # If not yet generated in MinIO, render on-demand in memory and upload
-    if not minio_service.object_exists(object_key):
+    existing_meta = await asyncio.to_thread(minio_service.get_object_metadata, object_key)
+    needs_render = (
+        existing_meta is None
+        or existing_meta.get("x-amz-meta-ticket-render-version") != minio_service.BOARDING_PASS_RENDER_VERSION
+        or existing_meta.get("x-amz-meta-ticket-status") != expected_status
+    )
+
+    # If not yet generated in MinIO (or stale/legacy render), render on-demand in memory and upload
+    if needs_render:
         flight_num = "N/A"
         dep_airport = "N/A"
         arr_airport = "N/A"
         dep_time = None
-        if ticket.flight_seat and ticket.flight_seat.flight:
-            fl = ticket.flight_seat.flight
-            flight_num = fl.flight_number
-            dep_airport = fl.departure_airport
-            arr_airport = fl.arrival_airport
-            dep_time = fl.departure_time
+        seat_num = "N/A"
+        if ticket.flight_seat:
+            if ticket.flight_seat.flight:
+                fl = ticket.flight_seat.flight
+                flight_num = fl.flight_number
+                dep_airport = (fl.departure_airport or "").strip() or "N/A"
+                arr_airport = (fl.arrival_airport or "").strip() or "N/A"
+                dep_time = fl.departure_time
+            if ticket.flight_seat.seat:
+                seat_num = ticket.flight_seat.seat.seat_number
 
         ticket_payload = {
             "booking_code": booking_code,
             "ticket_id": ticket.ticket_id,
             "passenger_name": ticket.passenger_name,
+            "seat_number": seat_num,
             "price": str(ticket.price),
-            "status": ticket.status,
+            "status": expected_status,
             "flight_seat_id": ticket.flight_seat_id,
             "flight_number": flight_num,
             "departure_airport": dep_airport,
@@ -132,7 +151,13 @@ async def download_ticket_pdf(
             "departure_time": dep_time.isoformat() if dep_time else None,
         }
         pdf_bytes = minio_service.generate_boarding_pass_pdf(ticket_payload)
-        minio_service.upload_ticket_pdf(booking_code, ticket_id, pdf_bytes)
+        await asyncio.to_thread(
+            minio_service.upload_ticket_pdf,
+            booking_code,
+            ticket_id,
+            pdf_bytes,
+            minio_service.build_ticket_pdf_metadata(expected_status),
+        )
 
     presigned_url = minio_service.get_presigned_download_url(
         object_key=object_key,
@@ -143,11 +168,15 @@ async def download_ticket_pdf(
         return RedirectResponse(
             url=presigned_url,
             status_code=status.HTTP_307_TEMPORARY_REDIRECT,
+            headers={"Cache-Control": "no-store"},
         )
 
-    return {
-        "ticket_id": ticket_id,
-        "booking_code": booking_code,
-        "download_url": presigned_url,
-        "expires_in_seconds": 900,
-    }
+    return JSONResponse(
+        content={
+            "ticket_id": ticket_id,
+            "booking_code": booking_code,
+            "download_url": presigned_url,
+            "expires_in_seconds": 900,
+        },
+        headers={"Cache-Control": "no-store"},
+    )

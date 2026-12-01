@@ -28,6 +28,7 @@ import time
 import asyncpg
 import redis.asyncio as aioredis
 from app.core.config import settings
+from app.services.admin_seed import ensure_admin_user_asyncpg
 
 BCRYPT_PASSWORD_HASH = "$2b$10$CRCpLuwFqEw/ZMqxpSzpEuM5euYTrdJFWDJkEO41v/K/lkzD7DZ6C"  # "password123"
 
@@ -42,7 +43,8 @@ TARGET_FLIGHT_SEATS = 5_000_000
 async def audit_state(conn: asyncpg.Connection) -> dict[str, int]:
     """Audit current database table counts."""
     counts = {}
-    counts["customer"] = await conn.fetchval("SELECT count(*) FROM customer;")
+    counts["customer"] = await conn.fetchval("SELECT count(*) FROM customer WHERE role = 'USER';")
+    counts["customer_admin"] = await conn.fetchval("SELECT count(*) FROM customer WHERE role = 'ADMIN';")
     counts["plane"] = await conn.fetchval("SELECT count(*) FROM plane;")
     counts["seat"] = await conn.fetchval("SELECT count(*) FROM seat;")
     counts["flight"] = await conn.fetchval("SELECT count(*) FROM flight;")
@@ -101,7 +103,7 @@ async def full_baseline_reseed(conn: asyncpg.Connection) -> None:
     t0 = time.perf_counter()
     await conn.execute(f"""
         INSERT INTO customer (
-            customer_id, first_name, last_name, email, password_hash,
+            customer_id, first_name, last_name, email, password_hash, role,
             city, postal_code, division, country, date_of_birth, created_at
         )
         SELECT 
@@ -110,6 +112,7 @@ async def full_baseline_reseed(conn: asyncpg.Connection) -> None:
             'User' || i,
             'user_' || i || '@example.com',
             '{BCRYPT_PASSWORD_HASH}',
+            'USER',
             (ARRAY['New York', 'Los Angeles', 'Chicago', 'Houston', 'Phoenix', 'Philadelphia', 'San Antonio', 'San Diego', 'Dallas', 'San Jose'])[(i % 10) + 1],
             LPAD(((i % 90000) + 10000)::text, 5, '0'),
             (ARRAY['NY', 'CA', 'IL', 'TX', 'AZ', 'PA', 'TX', 'CA', 'TX', 'CA'])[(i % 10) + 1],
@@ -119,6 +122,8 @@ async def full_baseline_reseed(conn: asyncpg.Connection) -> None:
         FROM generate_series(1, {TARGET_CUSTOMERS}) AS i;
     """)
     print(f" -> {TARGET_CUSTOMERS:,} customers seeded in {time.perf_counter() - t0:.2f}s")
+    admin_id = await ensure_admin_user_asyncpg(conn)
+    print(f" -> Seeded admin user '{settings.ADMIN_EMAIL}' (id={admin_id})")
 
     # 4. Seed 100 Planes
     print(f"4. Seeding {TARGET_PLANES} aircraft planes...")
@@ -229,7 +234,7 @@ async def full_baseline_reseed(conn: asyncpg.Connection) -> None:
     # 9. Sync Postgres Sequences
     print("9. Updating sequence counters...")
     await conn.execute(f"""
-        SELECT setval('customer_customer_id_seq', {TARGET_CUSTOMERS}, true);
+        SELECT setval('customer_customer_id_seq', (SELECT COALESCE(MAX(customer_id), {TARGET_CUSTOMERS}) FROM customer), true);
         SELECT setval('plane_plane_id_seq', {TARGET_PLANES}, true);
         SELECT setval('seat_seat_id_seq', {TARGET_SEATS}, true);
         SELECT setval('flight_flight_id_seq', {TARGET_FLIGHTS}, true);
@@ -274,8 +279,11 @@ async def fast_selective_reset(conn: asyncpg.Connection) -> None:
 
     # 4. Reset modified customer names
     updated_cust = await conn.execute(
-        "UPDATE customer SET first_name = 'Customer' || customer_id, last_name = 'User' || customer_id WHERE first_name LIKE 'Updated_%';"
+        "UPDATE customer SET first_name = 'Customer' || customer_id, last_name = 'User' || customer_id WHERE role = 'USER' AND first_name LIKE 'Updated_%';"
     )
+
+    # 4b. Ensure .env admin user
+    await ensure_admin_user_asyncpg(conn)
 
     # 5. Sync sequences
     await conn.execute("""

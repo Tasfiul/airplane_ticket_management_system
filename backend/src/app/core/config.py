@@ -1,11 +1,14 @@
+from pathlib import Path
 from typing import Any
 from pydantic import computed_field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_BACKEND_ENV_FILE = Path(__file__).resolve().parents[3] / ".env"
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(".env", str(_BACKEND_ENV_FILE)),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -63,6 +66,12 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
     BCRYPT_ROUNDS: int = 12
 
+    # Seeded Admin User Configuration (from .env)
+    ADMIN_EMAIL: str = "admin@skypal.com"
+    ADMIN_PASSWORD: str = "AdminPass123!"
+    ADMIN_FIRST_NAME: str = "System"
+    ADMIN_LAST_NAME: str = "Admin"
+
     # MinIO Document Vault (S3 Compatible Storage)
     MINIO_HOST: str = "localhost"
     MINIO_PORT: int = 9000
@@ -95,6 +104,17 @@ class Settings(BaseSettings):
     NGINX_LIMIT_CONN_GLOBAL: int = 2000
     NGINX_LIMIT_CONN_STATUS: int = 429
     NGINX_LIMIT_CONN_LOG_LEVEL: str = "warn"
+
+    # Gemini AI Assistant Configuration
+    GEMINI_API_KEY: str | None = None
+    GEMINI_MODEL: str = "gemini-3-flash-preview"
+    GEMINI_FALLBACK_MODELS: str = "gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-3.8-flash,gemini-flash-latest"
+    GEMINI_API_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta"
+    GEMINI_TIMEOUT_SECONDS: float = 15.0
+    ASSISTANT_SESSION_TTL_SECONDS: int = 1800
+    ASSISTANT_HOLD_DURATION_SECONDS: int = 600
+    ASSISTANT_MAX_HISTORY_MESSAGES: int = 20
+    ASSISTANT_MAX_TOOL_ITERATIONS: int = 6
 
     @model_validator(mode="before")
     @classmethod
@@ -198,6 +218,13 @@ class Settings(BaseSettings):
                 if alt in values:
                     values["NGINX_LIMIT_CONN_LOG_LEVEL"] = values[alt]
                     break
+            if not values.get("GEMINI_API_KEY"):
+                for alt in ("GOOGLE_API_KEY", "GOOGLE_AI_STUDIO_API_KEY"):
+                    if values.get(alt):
+                        values["GEMINI_API_KEY"] = values[alt]
+                        break
+            if isinstance(values.get("GEMINI_API_KEY"), str) and not values["GEMINI_API_KEY"].strip():
+                values["GEMINI_API_KEY"] = None
         return values
 
     @computed_field

@@ -75,3 +75,27 @@ class Ticket(Base):
         "FlightSeat",
         back_populates="tickets",
     )
+
+    @property
+    def seat_number(self) -> str | None:
+        from sqlalchemy import inspect
+        state = inspect(self)
+        if "flight_seat" in state.dict:
+            fs = self.flight_seat
+            if fs is not None:
+                fs_state = inspect(fs)
+                if "seat" in fs_state.dict and fs.seat is not None:
+                    return fs.seat.seat_number
+        return None
+
+    @property
+    def cabin_class(self) -> str | None:
+        from sqlalchemy import inspect
+        state = inspect(self)
+        if "flight_seat" in state.dict:
+            fs = self.flight_seat
+            if fs is not None:
+                fs_state = inspect(fs)
+                if "seat" in fs_state.dict and fs.seat is not None:
+                    return fs.seat.seat_class
+        return None

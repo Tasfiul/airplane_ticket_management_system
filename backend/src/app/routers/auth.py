@@ -117,6 +117,7 @@ async def login(
             "last_name": cust.last_name,
             "email": cust.email,
             "password_hash": cust.password_hash,
+            "role": cust.role,
             "city": cust.city,
             "postal_code": cust.postal_code,
             "division": cust.division,
@@ -144,7 +145,10 @@ async def login(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    access_token = create_access_token(subject=customer_auth["customer_id"])
+    access_token = create_access_token(
+        subject=customer_auth["customer_id"],
+        extra_claims={"role": customer_auth.get("role", "USER")},
+    )
 
     # Prepare customer response object (without password_hash)
     customer_dict = dict(customer_auth)

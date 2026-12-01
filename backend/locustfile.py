@@ -17,6 +17,7 @@ User Personas & Traffic Weights:
 """
 
 import datetime
+import os
 import random
 import time
 import uuid
@@ -541,6 +542,32 @@ class EdgeCaseChaosUser(BaseTicketUser):
     min_wait = 0.2
     max_wait = 0.8
 
+    def on_start(self) -> None:
+        self.admin_token: str | None = None
+        admin_email = os.getenv("ADMIN_EMAIL", "admin@skypal.com")
+        admin_password = os.getenv("ADMIN_PASSWORD", "AdminPass123!")
+        with self.client.post(
+            "/api/v1/auth/login",
+            json={"email": admin_email, "password": admin_password},
+            name="/api/v1/auth/login",
+            catch_response=True,
+        ) as resp:
+            if resp.status_code == 200:
+                try:
+                    self.admin_token = resp.json().get("access_token")
+                    resp.success()
+                except Exception:
+                    pass
+            elif resp.status_code in (401, 404):
+                resp.success()
+
+    @property
+    def admin_headers(self) -> dict[str, str]:
+        headers = {"Accept": "application/json"}
+        if self.admin_token:
+            headers["Authorization"] = f"Bearer {self.admin_token}"
+        return headers
+
     @task(25)
     def cancel_non_existent_booking(self) -> None:
         """Edge Case: Attempt to cancel a booking ID that does not exist.
@@ -665,6 +692,7 @@ class EdgeCaseChaosUser(BaseTicketUser):
         with self.client.post(
             "/api/v1/flights",
             json=payload,
+            headers=self.admin_headers,
             name="/api/v1/flights",
             catch_response=True,
         ) as resp:
@@ -676,6 +704,6 @@ class EdgeCaseChaosUser(BaseTicketUser):
     @task(5)
     def admin_fleet_metrics(self) -> None:
         """Occasional operational read: Check fleet planes and admin metrics."""
-        self.client.get("/api/v1/admin/metrics", name="/api/v1/admin/metrics")
-        self.client.get("/api/v1/admin/planes", name="/api/v1/admin/planes")
+        self.client.get("/api/v1/admin/metrics", headers=self.admin_headers, name="/api/v1/admin/metrics")
+        self.client.get("/api/v1/admin/planes", headers=self.admin_headers, name="/api/v1/admin/planes")
         self.client.get("/health", name="/health")

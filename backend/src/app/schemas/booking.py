@@ -13,7 +13,7 @@ class TicketItemCreate(BaseModel):
 class BookingCreate(BaseModel):
     customer_id: int = Field(..., ge=1, le=2_147_483_647, examples=[1])
     tickets: list[TicketItemCreate] = Field(..., min_length=1, max_length=50)
-    hold_token: str | None = Field(default=None, max_length=64, pattern=r"^[A-Za-z0-9\-]*$")
+    hold_token: str | None = Field(default=None, max_length=128, pattern=r"^[A-Za-z0-9\-,]*$")
     status: str | None = Field(default=None, pattern="^(PENDING|PAID|CANCELLED|EXPIRED)$")
 
 
@@ -23,6 +23,8 @@ class TicketResponse(BaseModel):
     ticket_id: int = Field(..., ge=1, le=9_223_372_036_854_775_807)
     booking_id: int = Field(..., ge=1, le=9_223_372_036_854_775_807)
     flight_seat_id: int = Field(..., ge=1, le=9_223_372_036_854_775_807)
+    seat_number: str | None = None
+    cabin_class: str | None = None
     passenger_name: str
     price: Decimal
     status: str
@@ -54,6 +56,7 @@ class SeatHoldRequest(BaseModel):
         ..., min_length=1, max_length=10, examples=[[1]]
     )
     hold_duration_seconds: int = Field(default=600, ge=60, le=1800, examples=[600])
+    hold_token: str | None = Field(default=None, max_length=64, pattern=r"^[A-Za-z0-9\-]*$")
 
 
 class SeatHoldResponse(BaseModel):
