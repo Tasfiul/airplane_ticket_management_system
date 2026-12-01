@@ -84,6 +84,9 @@ async def seed():
                 CURRENT_TIMESTAMP - ((i % 365) * interval '1 day')
             FROM generate_series(1, 50000) AS i;
         """)
+        await conn.execute(
+            "SELECT setval('customer_customer_id_seq', (SELECT COALESCE(MAX(customer_id), 1) FROM customer), true);"
+        )
         print(f" -> 50,000 customers seeded in {time.perf_counter() - t0:.2f}s")
 
         # 3b. Seed .env Admin User

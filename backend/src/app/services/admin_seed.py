@@ -24,6 +24,17 @@ async def ensure_admin_user_asyncpg(conn: asyncpg.Connection) -> int | None:
     last_name = (settings.ADMIN_LAST_NAME or "Admin").strip()[:50]
     pw_hash = hash_password(admin_password)
 
+    # Ensure sequence is ahead of any explicitly inserted customer IDs before UPSERT
+    await conn.execute(
+        """
+        SELECT setval(
+            'customer_customer_id_seq',
+            GREATEST(COALESCE((SELECT MAX(customer_id) FROM customer), 1), 1),
+            EXISTS (SELECT 1 FROM customer)
+        );
+        """
+    )
+
     admin_id = await conn.fetchval(
         """
         INSERT INTO customer (

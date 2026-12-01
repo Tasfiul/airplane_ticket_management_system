@@ -121,6 +121,9 @@ async def full_baseline_reseed(conn: asyncpg.Connection) -> None:
             CURRENT_TIMESTAMP - ((i % 365) * interval '1 day')
         FROM generate_series(1, {TARGET_CUSTOMERS}) AS i;
     """)
+    await conn.execute(f"""
+        SELECT setval('customer_customer_id_seq', (SELECT COALESCE(MAX(customer_id), {TARGET_CUSTOMERS}) FROM customer), true);
+    """)
     print(f" -> {TARGET_CUSTOMERS:,} customers seeded in {time.perf_counter() - t0:.2f}s")
     admin_id = await ensure_admin_user_asyncpg(conn)
     print(f" -> Seeded admin user '{settings.ADMIN_EMAIL}' (id={admin_id})")
